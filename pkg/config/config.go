@@ -8,11 +8,13 @@ type Config struct {
 }
 
 type VMConfig struct {
-	Name   string `mapstructure:"name"`
-	Memory int    `mapstructure:"memory"` // MB
-	CPUs   int    `mapstructure:"cpus"`
-	Image  string `mapstructure:"image"`
-	SSHKey string `mapstructure:"ssh_key"`
+	Name     string `mapstructure:"name"`
+	Memory   int    `mapstructure:"memory"` // MB
+	CPUs     int    `mapstructure:"cpus"`
+	DiskSize int    `mapstructure:"disk_size"` // GB
+	Image    string `mapstructure:"image"`
+	Pool     string `mapstructure:"pool"` // Storage pool name
+	SSHKey   string `mapstructure:"ssh_key"`
 }
 
 type ProviderConfig struct {
@@ -35,6 +37,7 @@ type CloudInitConfig struct {
 type GlobalConfig struct {
 	Providers       map[string]ProviderConfig `mapstructure:"providers"`
 	DefaultProvider string                    `mapstructure:"default_provider"`
+	ImageAliases    map[string]string         `mapstructure:"image_aliases"`
 }
 
 type LocalConfig struct {

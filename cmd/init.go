@@ -19,7 +19,9 @@ If the global configuration (~/.config/vmbarn/config.yaml) does not exist, it wi
   name: "dev-machine"
   memory: 2048
   cpus: 2
+  disk_size: 20 # GB
   image: "https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img"
+  # pool: "default"
   ssh_key: "~/.ssh/id_rsa.pub"
 
 cloud_init:
@@ -68,15 +70,23 @@ cloud_init:
 		}
 
 		globalContent := `providers:
-  local-libvirt:
+  session-libvirt:
     type: "libvirt"
-    uri: "qemu:///system"
+    uri: "qemu:///session"
+
+  system-libvirt:
+      type: "libvirt"
+      uri: "qemu:///system"
 
   # remote-server:
   #   type: "libvirt"
   #   uri: "qemu+ssh://user@192.168.1.50/system"
 
-default_provider: "local-libvirt"
+default_provider: "system-libvirt"
+
+image_aliases:
+  ubuntu-24.04: "https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img"
+  debian-12: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2"
 `
 		err = os.WriteFile(configFile, []byte(globalContent), 0644)
 		if err != nil {

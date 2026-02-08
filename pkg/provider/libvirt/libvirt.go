@@ -1,6 +1,7 @@
 package libvirt
 
 import (
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net"
@@ -18,7 +19,9 @@ import (
 )
 
 type LibvirtProvider struct {
-	conn *libvirt.Libvirt
+	qemu    *libvirt.Libvirt
+	storage *libvirt.Libvirt
+	network *libvirt.Libvirt
 }
 
 func NewLibvirtProvider(cfg config.ProviderConfig) (*LibvirtProvider, error) {
@@ -27,75 +30,168 @@ func NewLibvirtProvider(cfg config.ProviderConfig) (*LibvirtProvider, error) {
 		return nil, fmt.Errorf("invalid libvirt URI: %w", err)
 	}
 
-	var l *libvirt.Libvirt
+	// Helper to dial a socket
+	dial := func(socketName string) (*libvirt.Libvirt, error) {
+		var l *libvirt.Libvirt
+		var c net.Conn
+		var err error
 
-	if uri.Scheme == "qemu+ssh" || uri.Scheme == "ssh" {
-		user := uri.User.Username()
-		if user == "" {
-			user = "root"
-		}
-		host := uri.Host
+		if uri.Scheme == "qemu+ssh" || uri.Scheme == "ssh" {
+			user := uri.User.Username()
+			if user == "" {
+				user = "root"
+			}
+			host := uri.Host
 
-		keyPath := os.Getenv("HOME") + "/.ssh/id_rsa"
-		key, err := os.ReadFile(keyPath)
-		if err != nil {
-			return nil, fmt.Errorf("unable to read private key: %v", err)
-		}
-		signer, err := ssh.ParsePrivateKey(key)
-		if err != nil {
-			return nil, fmt.Errorf("unable to parse private key: %v", err)
-		}
+			keyPath := os.Getenv("HOME") + "/.ssh/id_rsa"
+			key, err := os.ReadFile(keyPath)
+			if err != nil {
+				return nil, fmt.Errorf("unable to read private key: %v", err)
+			}
+			signer, err := ssh.ParsePrivateKey(key)
+			if err != nil {
+				return nil, fmt.Errorf("unable to parse private key: %v", err)
+			}
 
-		sshConfig := &ssh.ClientConfig{
-			User: user,
-			Auth: []ssh.AuthMethod{
-				ssh.PublicKeys(signer),
-			},
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-			Timeout:         5 * time.Second,
-		}
+			sshConfig := &ssh.ClientConfig{
+				User: user,
+				Auth: []ssh.AuthMethod{
+					ssh.PublicKeys(signer),
+				},
+				HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+				Timeout:         5 * time.Second,
+			}
 
-		client, err := ssh.Dial("tcp", host, sshConfig)
-		if err != nil {
-			return nil, fmt.Errorf("failed to dial ssh: %w", err)
-		}
+			client, err := ssh.Dial("tcp", host, sshConfig)
+			if err != nil {
+				return nil, fmt.Errorf("failed to dial ssh: %w", err)
+			}
 
-		c, err := client.Dial("unix", "/var/run/libvirt/libvirt-sock")
-		if err != nil {
-			return nil, fmt.Errorf("failed to connect to remote libvirt sock: %w", err)
+			// Remote always uses /var/run/libvirt/... ?
+			// For remote, usually the monolithic socket is available, or we need to guess.
+			// Let's assume /var/run/libvirt/ for now.
+			path := "/var/run/libvirt/" + socketName
+			c, err = client.Dial("unix", path)
+			if err != nil {
+				return nil, fmt.Errorf("failed to connect to remote sock %s: %w", path, err)
+			}
+
+		} else {
+			// Local connection
+			baseDir := "/var/run/libvirt"
+			if uri.Path == "/session" {
+				uid := os.Getuid()
+				baseDir = fmt.Sprintf("/run/user/%d/libvirt", uid)
+			}
+			socketPath := filepath.Join(baseDir, socketName)
+
+			c, err = net.DialTimeout("unix", socketPath, 2*time.Second)
+			if err != nil {
+				return nil, err // Return raw error to check for ENOENT
+			}
 		}
 
 		l = libvirt.New(c)
-
-	} else {
-		c, err := net.DialTimeout("unix", "/var/run/libvirt/libvirt-sock", 2*time.Second)
-		if err != nil {
-			return nil, fmt.Errorf("failed to dial local libvirt: %w", err)
+		if err := l.Connect(); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("failed to connect to libvirt: %w", err)
 		}
-		l = libvirt.New(c)
+		return l, nil
 	}
 
-	if err := l.Connect(); err != nil {
-		return nil, fmt.Errorf("failed to connect to libvirt: %w", err)
+	// 1. Try Monolithic / Proxy
+	// Standard socket name for monolithic is 'libvirt-sock'
+	mainConn, err := dial("libvirt-sock")
+	if err == nil {
+		// Success! Use for all.
+		return &LibvirtProvider{
+			qemu:    mainConn,
+			storage: mainConn,
+			network: mainConn,
+		}, nil
 	}
 
-	return &LibvirtProvider{conn: l}, nil
+	// If failed, check if it was just "socket missing" (modular) or something else
+	// But simple approach: Try modular.
+
+	// 2. Try Modular
+	p := &LibvirtProvider{}
+
+	// QEMU
+	if p.qemu, err = dial("virtqemud-sock"); err != nil {
+		return nil, fmt.Errorf("failed to connect to virtqemud: %w", err)
+	}
+
+	// Storage
+	if p.storage, err = dial("virtstoraged-sock"); err != nil {
+		fmt.Printf("Warning: Failed to connect to storage: %v. Storage operations will fail.\n", err)
+	}
+
+	// Network
+	if p.network, err = dial("virtnetworkd-sock"); err != nil {
+		fmt.Printf("Warning: Failed to connect to network: %v. Network operations will fail.\n", err)
+	}
+
+	return p, nil
 }
 
 func (p *LibvirtProvider) Create(cfg config.Config, isoPath string) error {
-	poolName := "default"
+	if p.storage == nil {
+		return fmt.Errorf("storage connection unavailable")
+	}
+	if p.qemu == nil {
+		return fmt.Errorf("qemu connection unavailable")
+	}
+
+	poolName := cfg.VM.Pool
+	if poolName == "" {
+		poolName = "default"
+	}
 
 	// 1. Handle Base Image
 	imageName := filepath.Base(cfg.VM.Image)
 	baseVolName := "base-" + imageName
 
 	// Check if base volume exists
-	pool, err := p.conn.StoragePoolLookupByName(poolName)
+	pool, err := p.storage.StoragePoolLookupByName(poolName)
 	if err != nil {
-		return fmt.Errorf("storage pool '%s' not found: %w", poolName, err)
+		fmt.Printf("Debug: StoragePoolLookupByName error: %v\n", err)
+		// If pool is "default" and not found, try to create it
+		if poolName == "default" {
+			fmt.Println("Default storage pool not found, creating...")
+			poolXML := `<pool type='dir'>
+  <name>default</name>
+  <target>
+    <path>/var/lib/libvirt/images</path>
+  </target>
+</pool>`
+			// Create directory if not exists (requires sudo potentially, but let's try)
+			if err := os.MkdirAll("/var/lib/libvirt/images", 0755); err != nil {
+				// Ignore error, maybe it exists or we can't created it.
+				// Libvirt might create it.
+			}
+			pool, err = p.storage.StoragePoolDefineXML(poolXML, 0)
+			if err != nil {
+				return fmt.Errorf("failed to define default pool: %w", err)
+			}
+			if err := p.storage.StoragePoolBuild(pool, 0); err != nil {
+				// Build creates the directory
+				// return fmt.Errorf("failed to build default pool: %w", err)
+				// Continue, sometimes build fails if dir exists
+			}
+			if err := p.storage.StoragePoolCreate(pool, 0); err != nil {
+				return fmt.Errorf("failed to start default pool: %w", err)
+			}
+			// Refresh to be safe
+			// p.storage.StoragePoolRefresh(pool, 0)
+
+			// Re-lookup to get the handle properly? No, 'pool' var is valid.
+		} else {
+			return fmt.Errorf("storage pool '%s' not found: %w", poolName, err)
+		}
 	}
 
-	_, err = p.conn.StorageVolLookupByName(pool, baseVolName)
+	_, err = p.storage.StorageVolLookupByName(pool, baseVolName)
 	if err != nil {
 		// Not found, download and upload
 		fmt.Println("Base image not found, downloading...")
@@ -122,22 +218,14 @@ func (p *LibvirtProvider) Create(cfg config.Config, isoPath string) error {
 	// 2. Create VM Volume (Clone)
 	vmVolName := cfg.VM.Name + ".qcow2"
 	fmt.Println("Creating VM volume...")
-	// We can't use StorageVolCreateXMLFrom nicely without complex XML.
-	// Simpler: Create a new volume backed by the base volume?
-	// Or just copy? Copy is slow.
-	// Let's use qcow2 backing chain if possible.
-	// <volume><name>...</name><target><format type='qcow2'/></target><backingStore><path>...</path><format type='qcow2'/></backingStore></volume>
+
 	// We need the path of the base volume.
-	baseVol, err := p.conn.StorageVolLookupByName(pool, baseVolName)
+	baseVol, err := p.storage.StorageVolLookupByName(pool, baseVolName)
 	if err != nil {
 		return err
 	}
 
-	// Get base vol path
-	// We need to dump XML to find the path? Or use StorageVolGetPath?
-	// StorageVolGetPath is not in the go-libvirt simple methods?
-	// Usually we use XML to get the path.
-	baseVolXMLDesc, err := p.conn.StorageVolGetXMLDesc(baseVol, 0)
+	baseVolXMLDesc, err := p.storage.StorageVolGetXMLDesc(baseVol, 0)
 	if err != nil {
 		return err
 	}
@@ -147,9 +235,16 @@ func (p *LibvirtProvider) Create(cfg config.Config, isoPath string) error {
 		return fmt.Errorf("could not find path for base volume")
 	}
 
+	// Calculate disk size
+	diskSizeGB := cfg.VM.DiskSize
+	if diskSizeGB == 0 {
+		diskSizeGB = 10
+	}
+	diskSizeBytes := uint64(diskSizeGB) * 1024 * 1024 * 1024
+
 	vmVolXML := fmt.Sprintf(`<volume>
   <name>%s</name>
-  <capacity>10737418240</capacity>
+  <capacity>%d</capacity>
   <target>
     <format type='qcow2'/>
   </target>
@@ -157,12 +252,10 @@ func (p *LibvirtProvider) Create(cfg config.Config, isoPath string) error {
     <path>%s</path>
     <format type='qcow2'/>
   </backingStore>
-</volume>`, vmVolName, basePath)
-	// Note: capacity 10GB hardcoded for now, or use same as base?
-	// If backing store is used, capacity acts as limit.
-	// Let's assume 10G or config.
+</volume>`, vmVolName, diskSizeBytes, basePath)
+	// Note: capacity acts as limit.
 
-	vmVol, err := p.conn.StorageVolCreateXML(pool, vmVolXML, 0)
+	vmVol, err := p.storage.StorageVolCreateXML(pool, vmVolXML, 0)
 	if err != nil {
 		// If exists, maybe ignore?
 		// For now error.
@@ -184,11 +277,11 @@ func (p *LibvirtProvider) Create(cfg config.Config, isoPath string) error {
 	}
 
 	// Get paths for Domain XML
-	vmVolXMLDesc, _ := p.conn.StorageVolGetXMLDesc(vmVol, 0)
+	vmVolXMLDesc, _ := p.storage.StorageVolGetXMLDesc(vmVol, 0)
 	vmVolPath := extractPathFromVolXML(vmVolXMLDesc)
 
-	isoVol, _ := p.conn.StorageVolLookupByName(pool, isoVolName)
-	isoVolXMLDesc, _ := p.conn.StorageVolGetXMLDesc(isoVol, 0)
+	isoVol, _ := p.storage.StorageVolLookupByName(pool, isoVolName)
+	isoVolXMLDesc, _ := p.storage.StorageVolGetXMLDesc(isoVol, 0)
 	isoVolPath := extractPathFromVolXML(isoVolXMLDesc)
 
 	// 4. Define Domain
@@ -230,13 +323,13 @@ func (p *LibvirtProvider) Create(cfg config.Config, isoPath string) error {
 </domain>`, cfg.VM.Name, cfg.VM.Memory, cfg.VM.CPUs, vmVolPath, isoVolPath)
 
 	fmt.Println("Defining domain...")
-	dom, err := p.conn.DomainDefineXML(domainXML)
+	dom, err := p.qemu.DomainDefineXML(domainXML)
 	if err != nil {
 		return fmt.Errorf("failed to define domain: %w", err)
 	}
 
 	fmt.Println("Starting domain...")
-	if err := p.conn.DomainCreate(dom); err != nil {
+	if err := p.qemu.DomainCreate(dom); err != nil {
 		return fmt.Errorf("failed to start domain: %w", err)
 	}
 
@@ -244,93 +337,59 @@ func (p *LibvirtProvider) Create(cfg config.Config, isoPath string) error {
 }
 
 func (p *LibvirtProvider) uploadVolume(pool libvirt.StoragePool, volName string, r io.Reader, size uint64) error {
+	if p.storage == nil {
+		return fmt.Errorf("storage connection unavailable")
+	}
 
 	// Check if vol exists
-
-	_, err := p.conn.StorageVolLookupByName(pool, volName)
-
+	_, err := p.storage.StorageVolLookupByName(pool, volName)
 	if err == nil {
-
-		vol, _ := p.conn.StorageVolLookupByName(pool, volName)
-
-		p.conn.StorageVolDelete(vol, 0)
-
+		vol, _ := p.storage.StorageVolLookupByName(pool, volName)
+		p.storage.StorageVolDelete(vol, 0)
 	}
 
 	xml := fmt.Sprintf(`<volume>
-
   <name>%s</name>
-
   <capacity>%d</capacity>
-
   <target>
-
     <format type='qcow2'/>
-
   </target>
-
 </volume>`, volName, size)
 
 	if strings.HasSuffix(volName, ".iso") {
-
 		xml = fmt.Sprintf(`<volume>
-
   <name>%s</name>
-
   <capacity>%d</capacity>
-
   <target>
-
     <format type='raw'/>
-
   </target>
-
 </volume>`, volName, size)
-
 	}
 
-	vol, err := p.conn.StorageVolCreateXML(pool, xml, 0)
-
+	vol, err := p.storage.StorageVolCreateXML(pool, xml, 0)
 	if err != nil {
-
 		return err
-
 	}
 
-	if err := p.conn.StorageVolUpload(vol, r, 0, size, 0); err != nil {
-
+	if err := p.storage.StorageVolUpload(vol, r, 0, size, 0); err != nil {
 		return err
-
 	}
 
 	return nil
+}
 
+type VolumeXML struct {
+	Target struct {
+		Path string `xml:"path"`
+	} `xml:"target"`
 }
 
 func extractPathFromVolXML(xmlDesc string) string {
-
-	// Poor man's XML parsing
-
-	start := strings.Index(xmlDesc, "<path>")
-
-	if start == -1 {
-
+	var vol VolumeXML
+	if err := xml.Unmarshal([]byte(xmlDesc), &vol); err != nil {
 		return ""
-
 	}
-
-	start += 6
-
-	end := strings.Index(xmlDesc[start:], "</path>")
-
-	if end == -1 {
-
-		return ""
-
-	}
-
-	return xmlDesc[start : start+end]
-
+	return vol.Target.Path
 }
 
 func (p *LibvirtProvider) Start(cfg config.Config) error { return nil }
@@ -338,63 +397,98 @@ func (p *LibvirtProvider) Start(cfg config.Config) error { return nil }
 func (p *LibvirtProvider) Stop(cfg config.Config) error { return nil }
 
 func (p *LibvirtProvider) Destroy(cfg config.Config) error {
-
 	// 1. Destroy Domain
-
-	dom, err := p.conn.DomainLookupByName(cfg.VM.Name)
-
-	if err != nil {
-
-		return err
-
+	if p.qemu != nil {
+		dom, err := p.qemu.DomainLookupByName(cfg.VM.Name)
+		if err == nil {
+			// Only try to destroy if domain exists
+			if err := p.qemu.DomainDestroy(dom); err != nil {
+				// Domain might be already shut down, continue
+				// fmt.Printf("Warning: Failed to destroy domain: %v\n", err)
+			}
+			if err := p.qemu.DomainUndefine(dom); err != nil {
+				return fmt.Errorf("failed to undefine domain: %w", err)
+			}
+		} else {
+			// Domain doesn't exist, maybe just volumes left
+			fmt.Println("Domain not found, checking volumes...")
+		}
 	}
 
-	p.conn.DomainDestroy(dom) // Stop
+	// 2. Delete Volumes
+	if p.storage != nil {
+		poolName := cfg.VM.Pool
+		if poolName == "" {
+			poolName = "default"
+		}
+		pool, err := p.storage.StoragePoolLookupByName(poolName)
+		if err != nil {
+			// If pool not found, we can't delete volumes.
+			// fmt.Printf("Warning: Pool '%s' not found, skipping volume deletion.\n", poolName)
+			return nil
+		}
 
-	p.conn.DomainUndefine(dom) // Undefine
+		// Delete VM Volume
+		vmVolName := cfg.VM.Name + ".qcow2"
+		if vol, err := p.storage.StorageVolLookupByName(pool, vmVolName); err == nil {
+			if err := p.storage.StorageVolDelete(vol, 0); err != nil {
+				fmt.Printf("Warning: Failed to delete volume %s: %v\n", vmVolName, err)
+			} else {
+				fmt.Printf("Deleted volume %s\n", vmVolName)
+			}
+		}
 
-	// 2. Delete Volumes?
-
-	// Usually vagrant destroy deletes volumes too.
+		// Delete Cloud-Init ISO
+		isoVolName := cfg.VM.Name + "-cidata.iso"
+		if vol, err := p.storage.StorageVolLookupByName(pool, isoVolName); err == nil {
+			if err := p.storage.StorageVolDelete(vol, 0); err != nil {
+				fmt.Printf("Warning: Failed to delete ISO %s: %v\n", isoVolName, err)
+			} else {
+				fmt.Printf("Deleted ISO %s\n", isoVolName)
+			}
+		}
+	}
 
 	return nil
-
 }
 
 func (p *LibvirtProvider) Status(cfg config.Config) (string, error) { return "", nil }
 
 func (p *LibvirtProvider) GetIP(cfg config.Config) (string, error) {
+	if p.network == nil {
+		return "", fmt.Errorf("network connection unavailable")
+	}
+
+	timeout := time.After(2 * time.Minute)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
 
 	// Look for DHCP leases
-
 	// We need the network name. 'default'
-
-	net, err := p.conn.NetworkLookupByName("default")
-
+	net, err := p.network.NetworkLookupByName("default")
 	if err != nil {
-
 		return "", err
-
 	}
 
-	leases, _, err := p.conn.NetworkGetDhcpLeases(net, nil, 0, 0)
+	fmt.Print("Waiting for IP...")
+	for {
+		select {
+		case <-timeout:
+			fmt.Println()
+			return "", fmt.Errorf("timeout waiting for IP")
+		case <-ticker.C:
+			leases, _, err := p.network.NetworkGetDhcpLeases(net, nil, 0, 0)
+			if err != nil {
+				continue
+			}
 
-	if err != nil {
-
-		return "", err
-
-	}
-
-	for _, lease := range leases {
-
-		if len(lease.Hostname) > 0 && lease.Hostname[0] == cfg.VM.Name {
-
-			return lease.Ipaddr, nil
-
+			for _, lease := range leases {
+				if len(lease.Hostname) > 0 && lease.Hostname[0] == cfg.VM.Name {
+					fmt.Println()
+					return lease.Ipaddr, nil
+				}
+			}
+			fmt.Print(".")
 		}
-
 	}
-
-	return "", fmt.Errorf("ip not found")
-
 }

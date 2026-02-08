@@ -39,7 +39,7 @@ func initConfig() {
 		os.Exit(1)
 	}
 
-	globalViper := viper.New()
+	globalViper := viper.NewWithOptions(viper.KeyDelimiter("::"))
 	globalViper.AddConfigPath(filepath.Join(home, ".config", "vmbarn"))
 	globalViper.SetConfigName("config")
 	globalViper.SetConfigType("yaml")
@@ -74,6 +74,12 @@ func initConfig() {
 
 	// 3. Resolve Final Config
 	cfg.VM = localCfg.VM
+
+	// Resolve Image Alias
+	if url, ok := globalCfg.ImageAliases[cfg.VM.Image]; ok {
+		cfg.VM.Image = url
+	}
+
 	cfg.CloudInit = localCfg.CloudInit
 
 	providerName := localCfg.Provider
