@@ -1,0 +1,12 @@
+# Local .env file
+.env
+
+# SSH Keys (if generated locally)
+*.pem
+id_rsa
+id_rsa.pub
+
+# Logs
+*.log
+
+vmbarn

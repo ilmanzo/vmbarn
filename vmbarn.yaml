@@ -1,0 +1,16 @@
+vm:
+  name: "dev-machine"
+  memory: 2048
+  cpus: 2
+  image: "https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img"
+  ssh_key: "~/.ssh/id_rsa.pub"
+
+cloud_init:
+  script_dir: "./scripts"
+  user_data: |
+    #cloud-config
+    packages:
+      - curl
+      - git
+
+# provider: "local-libvirt" # Optional: Override default provider from global config
