@@ -5,7 +5,7 @@ vm:
   disk_size: 20 # GB
   image: "https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img"
   # pool: "default"
-  ssh_key: "/home/andrea/.ssh/id_rsa.pub"
+  ssh_key: "~/.ssh/id_rsa.pub"
 
 cloud_init:
   script_dir: "./scripts"
@@ -15,4 +15,4 @@ cloud_init:
       - curl
       - git
 
-#provider: "system-libvirt" # Optional: Override default provider from global config
+# provider: "local-libvirt" # Optional: Override default provider from global config

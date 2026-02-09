@@ -122,15 +122,11 @@ func NewLibvirtProvider(cfg config.ProviderConfig) (*LibvirtProvider, error) {
 		return nil, fmt.Errorf("failed to connect to virtqemud: %w", err)
 	}
 
-	// Storage
-	if p.storage, err = dial("virtstoraged-sock"); err != nil {
-		fmt.Printf("Warning: Failed to connect to storage: %v. Storage operations will fail.\n", err)
-	}
-
-	// Network
-	if p.network, err = dial("virtnetworkd-sock"); err != nil {
-		fmt.Printf("Warning: Failed to connect to network: %v. Network operations will fail.\n", err)
-	}
+	// virtqemud usually handles storage and network drivers internally as secondary drivers.
+	// Reuse the connection to avoid issues with specialized daemons (e.g. virtstoraged)
+	// possibly rejecting client identity setup from go-libvirt.
+	p.storage = p.qemu
+	p.network = p.qemu
 
 	return p, nil
 }
